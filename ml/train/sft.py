@@ -135,7 +135,14 @@ def main() -> None:
 
     import mlflow
     import torch
-    from chat_template import assert_non_thinking, format_for_sft, formatting_func
+    from chat_template import (
+        PIN_NAME,
+        assert_non_thinking,
+        format_for_sft,
+        formatting_func,
+        pin_official_template,
+        to_prompt_completion,
+    )
     from datasets import load_dataset
     from trl import SFTConfig, SFTTrainer
     from unsloth import FastLanguageModel
@@ -166,6 +173,23 @@ def main() -> None:
             load_in_4bit=cfg["load_in_4bit"],  # NF4 via bitsandbytes
             dtype=None,  # auto bf16 on Ampere+
         )
+
+        # Pin the official chat template of the exact base revision (byte-for-byte copy under
+        # train/templates/) *before anything renders*. Always pinned, not only when the config
+        # asks: the file is byte-identical to what revision cdbee75f… ships, so for the canonical
+        # base this is a no-op — and that no-op property is exactly what makes it safe to run
+        # unconditionally, turning any upstream/Unsloth template drift into a pinned rendering
+        # instead of silent corruption (the stray-control-tag leak of RESULTS.md §4). The v0.2
+        # config's `pin_chat_template:` records the intent in the lineage; an unknown pin name
+        # fails here rather than mid-run.
+        pin = cfg.get("pin_chat_template")
+        if pin is not None and pin != PIN_NAME:
+            raise SystemExit(
+                f"pin_chat_template {pin!r} is unknown — the only pinned template is {PIN_NAME!r} "
+                "(ml/train/templates/qwen3_4b_instruct_2507.jinja)"
+            )
+        pin_official_template(tokenizer)
+
         target_modules = resolve_target_modules(lora["target_modules"], model)
         log.info("target_modules resolved", spec=lora["target_modules"], modules=target_modules)
         mlflow.log_param("target_modules", ",".join(target_modules))
@@ -190,12 +214,32 @@ def main() -> None:
         dataset = load_dataset("json", data_files=str(ML_ROOT / cfg["dataset"]), split="train")
         eval_ds = load_dataset("json", data_files=str(ML_ROOT / cfg["eval_holdout"]), split="train")
 
+        # Completion-only loss (train.completion_only_loss, v0.2 config): convert every record to
+        # TRL's prompt-completion TEXT format — plain strings, so TRL feeds our pinned rendering
+        # straight to the tokenizer instead of re-rendering conversational lists itself — and drop
+        # the record-schema columns (lang/provenance/…) that have no place in a training batch.
+        # No formatting_func: TRL rejects the combination (a formatter flattens rows to
+        # language-modeling text, which has no completion to mask). With the flag absent/false
+        # nothing changes: same formatting_func, same columns, and completion_only_loss stays at
+        # its default (None → auto-detect → language-modeling → off), exactly as before.
+        completion_only = bool(tr.get("completion_only_loss", False))
+        fmt: Any = formatting_func(tokenizer)
+        if completion_only:
+
+            def _to_prompt_completion(example: dict[str, Any]) -> dict[str, str]:
+                prompt, completion = to_prompt_completion(tokenizer, example["messages"])
+                return {"prompt": prompt, "completion": completion}
+
+            dataset = dataset.map(_to_prompt_completion, remove_columns=dataset.column_names)
+            eval_ds = eval_ds.map(_to_prompt_completion, remove_columns=eval_ds.column_names)
+            fmt = None
+
         trainer = SFTTrainer(
             model=model,
             processing_class=tokenizer,
             train_dataset=dataset,
             eval_dataset=eval_ds,
-            formatting_func=formatting_func(tokenizer),
+            formatting_func=fmt,
             args=SFTConfig(
                 output_dir=str(ML_ROOT / "out" / "checkpoints"),
                 num_train_epochs=tr["epochs"],
@@ -214,6 +258,9 @@ def main() -> None:
                 save_strategy="epoch",
                 seed=cfg["seed"],
                 report_to="mlflow",
+                # None (flag absent/false) = TRL auto-detects from the dataset format, i.e. the
+                # pre-v0.2 behaviour; True only alongside the prompt-completion conversion above.
+                completion_only_loss=completion_only or None,
             ),
         )
 
@@ -242,6 +289,11 @@ def main() -> None:
         # save adapter AND merged bf16
         adapter_dir = ML_ROOT / out["adapter_dir"]
         merged_dir = ML_ROOT / out["merged_dir"]
+        # Re-pin (idempotent) so the tokenizer_config.json saved next to the adapter — and merged
+        # into the bf16 export — carries the pinned chat template: the serving stack renders with
+        # THAT template, and an artifact saved with a drifted one re-introduces the exact
+        # train/serve mismatch the pin exists to kill.
+        pin_official_template(tokenizer)
         model.save_pretrained(str(adapter_dir))
         tokenizer.save_pretrained(str(adapter_dir))
         model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")

@@ -1,0 +1,44 @@
+# v0.2 — completion-only-loss variant of the canonical SFT config (CLAUDE.md §5.2).
+# Configs are immutable: any hyperparameter change = NEW file, never mutate — so this is a copy of
+# qwen3-4b-qlora-dora.yaml with exactly two additions: `pin_chat_template` and
+# `train.completion_only_loss`. Rationale: served answers were prefixed with stray <tool_call>
+# control tags (RESULTS.md §4); training on the full rendering puts loss on the prompt-side
+# control tokens too, teaching the model to reproduce them. Completion-only loss restricts the
+# loss to the final assistant turn, and the template pin guarantees train and serve render
+# identically (byte-for-byte copy of the base revision's official template).
+base_model: Qwen/Qwen3-4B-Instruct-2507 # Apache-2.0
+revision: "cdbee75f17c01a7cc42f958dc650907174af0554" # verified 2026-07-25 · Apache-2.0 · ungated
+seed: 3407
+max_seq_len: 4096
+load_in_4bit: true # NF4 (bitsandbytes)
+pin_chat_template: official-qwen3-4b-instruct-2507 # ml/train/templates/qwen3_4b_instruct_2507.jinja
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  use_dora: true
+  target_modules: all-linear
+train:
+  epochs: 3
+  lr: 2.0e-4
+  scheduler: cosine
+  warmup_ratio: 0.03
+  per_device_batch: 4
+  grad_accum: 4 # effective 16
+  packing: true
+  bf16: true
+  optim: adamw_8bit
+  neftune_noise_alpha: 5 # cheap robustness bump; ablate once
+  completion_only_loss: true # v0.2: TRL prompt-completion text format; loss on the final assistant turn only
+chat_template: qwen3 # train non-thinking mode: enable_thinking=false
+dataset: data/processed/splits/train.jsonl
+eval_holdout: data/processed/splits/val.jsonl
+logging:
+  mlflow_experiment: sanad-sft
+  log_steps: 10
+outputs:
+  adapter_dir: out/adapter
+  merged_dir: out/merged-bf16
+budget:
+  max_peak_vram_gb: 16 # acceptance: single 24 GB GPU, <16 GB peak
+  max_cost_usd: 50 # logged to MLflow per run
