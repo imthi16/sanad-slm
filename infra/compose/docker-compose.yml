@@ -129,8 +129,12 @@ services:
   llamacpp:
     profiles: [edge]
     image: ghcr.io/ggml-org/llama.cpp:server
+    # --jinja: apply the chat template embedded in the GGUF (the pinned official template) instead
+    # of llama.cpp's built-in guesswork — a template mismatch is a suspected source of the stray
+    # <tool_call> leak (RESULTS.md §4). Same flag as serving/llamacpp/run.sh and the
+    # ops/runbooks demo launchers.
     command: >
-      -m /models/sanad-Q4_K_M.gguf -c 4096 --parallel 2
+      -m /models/sanad-Q4_K_M.gguf -c 4096 --parallel 2 --jinja
       --host 0.0.0.0 --port 8080 --metrics
     volumes:
       - ${SANAD_MODELS_DIR:-./models}:/models:ro
